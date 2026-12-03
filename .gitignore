@@ -1,0 +1,26 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Hugging Face / PyTorch local model caches (NEVER submit downloaded weights)
+.cache/
+models/
+hf_cache/
+huggingface_cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Environment & secrets
+.env
+.venv/
+venv/
+.streamlit/secrets.toml
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+.ipynb_checkpoints/
