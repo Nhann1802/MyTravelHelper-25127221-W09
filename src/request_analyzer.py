@@ -1,4 +1,4 @@
-"""Phân loại ý định (mDeBERTa-v3) và trích xuất thực thể du lịch tiếng Việt."""
+"""Phân loại ý định (mDeBERTa-v3) và trích xuất thực thể du lịch đa ngôn ngữ (hỗ trợ Tiếng Việt & Tiếng Anh)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pandas as pd
 
 from src.config import USER_INTENTS
 from src.model_manager import ModelManager
+from src.translator import TranslationService, get_translation_service
 from src.validators import segment_into_clauses, validate_text_input
 
 # Tên riêng viết hoa tiếng Việt (ví dụ: Nguyễn Văn An, Đà Nẵng, Vinpearl Resort)
@@ -33,10 +34,11 @@ _PERSON_PATTERN = re.compile(
 
 _KNOWN_LOCATIONS_PATTERN = re.compile(
     r"(?:"
-    r"TP\.\s*Hồ\s+Chí\s+Minh|Thành\s+phố\s+Hồ\s+Chí\s+Minh|TP\.?\s*HCM|Sài\s+Gòn|"
-    r"Hà\s+Nội|Đà\s+Nẵng|Đà\s+Lạt|Nha\s+Trang|Phú\s+Quốc|Hội\s+An|Huế|Hạ\s+Long|Sapa|Sa\s+Pa|"
+    r"TP\.\s*Hồ\s+Chí\s+Minh|Thành\s+phố\s+Hồ\s+Chí\s+Minh|TP\.?\s*HCM|Sài\s+Gòn|Ho\s+Chi\s+Minh\s+City|"
+    r"Hà\s+Nội|Hanoi|Đà\s+Nẵng|Da\s+Nang|Đà\s+Lạt|Da\s+Lat|Nha\s+Trang|Phú\s+Quốc|Phu\s+Quoc|"
+    r"Hội\s+An|Hoi\s+An|Huế|Hạ\s+Long|Sapa|Sa\s+Pa|"
     r"Vũng\s+Tàu|Cần\s+Thơ|Quy\s+Nhơn|Ninh\s+Bình|Phan\s+Thiết|Mũi\s+Né|Côn\s+Đảo|Phố\s+Cổ|Quận\s+\d+|"
-    r"Việt\s+Nam|Hàn\s+Quốc|Seoul|Busan|Jeju|Nhật\s+Bản|Tokyo|Kyoto|Osaka|Thái\s+Lan|Bangkok|Phuket|"
+    r"Việt\s+Nam|Vietnam|Hàn\s+Quốc|Seoul|Busan|Jeju|Nhật\s+Bản|Tokyo|Kyoto|Osaka|Thái\s+Lan|Bangkok|Phuket|"
     r"Singapore|Malaysia|Kuala\s+Lumpur|Đài\s+Loan|Đài\s+Bắc|Trung\s+Quốc|Pháp|Paris|Anh|London|Mỹ|Úc"
     r")",
     flags=re.IGNORECASE,
@@ -49,7 +51,8 @@ _CONTEXT_LOC_PATTERN = re.compile(
 
 _DATE_DURATION_RE = re.compile(
     r"(?:"
-    r"(?:từ\s+ngày\s+|ngày\s+)\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?(?:\s*(?:đến|tới|-|–)\s*(?:ngày\s+)?\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)?"
+    r"(?:từ\s+ngày\s+|ngày\s+)\d{1,2}\s+tháng\s+\d{1,2}(?:\s+năm\s+\d{4})?(?:\s*(?:đến|tới|-|–)\s*(?:ngày\s+)?\d{1,2}\s+tháng\s+\d{1,2}(?:\s+năm\s+\d{4})?)?"
+    r"|(?:từ\s+ngày\s+|ngày\s+)\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?(?:\s*(?:đến|tới|-|–)\s*(?:ngày\s+)?\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?)?"
     r"|\b\d+\s*ngày(?:\s+\d+\s*đêm)?\b"
     r"|\b\d+\s*đêm\b"
     r"|\btháng\s+\d{1,2}(?:\s+năm\s+\d{4})?\b"
@@ -63,9 +66,9 @@ _DATE_DURATION_RE = re.compile(
 _BUDGET_PRICE_RE = re.compile(
     r"(?:(?:dưới|khoảng|tầm|tối\s+đa|trên)\s+)?"
     r"(?:"
-    r"\b\d[\d.,]*\s*(?:triệu(?:\s+đồng|\s+VNĐ|\s+VND)?|tr(?:\s*đồng)?|nghìn|ngàn|k)\b(?:\s*(?:/đêm|mỗi\s+đêm|/người))?"
-    r"|\b\d[\d.,]*\s*(?:VNĐ|VND|USD|đồng)\b(?:\s*(?:/đêm|mỗi\s+đêm|/người))?"
-    r"|[$€£¥]\s?\d[\d.,]*(?:\s*(?:/đêm|mỗi\s+đêm))?"
+    r"\b\d[\d.,]*\s*(?:triệu(?:\s+đồng|\s+VNĐ|\s+VND)?|tr(?:\s*đồng)?|nghìn|ngàn|k)\b(?:\s*(?:/đêm|mỗi\s+đêm|một\s+đêm|/người))?"
+    r"|\b\d[\d.,]*\s*(?:VNĐ|VND|USD|đô\s+la(?:\s+Mỹ)?|đồng)\b(?:\s*(?:/đêm|mỗi\s+đêm|một\s+đêm|/người))?"
+    r"|[$€£¥]\s?\d[\d.,]*(?:\s*(?:/đêm|mỗi\s+đêm|một\s+đêm))?"
     r")",
     flags=re.IGNORECASE,
 )
@@ -143,20 +146,58 @@ def extract_vietnamese_travel_entities(source_text: str) -> list[dict[str, Any]]
 
 
 class TravelRequestAnalyzer:
-    """Phân loại ý định bằng mDeBERTa-v3 và trích xuất thực thể du lịch tiếng Việt."""
+    """Phân loại ý định bằng mDeBERTa-v3 và trích xuất thực thể du lịch đa ngôn ngữ."""
 
-    def __init__(self, model_manager: ModelManager | None = None) -> None:
+    def __init__(
+        self,
+        model_manager: ModelManager | None = None,
+        translator: TranslationService | None = None,
+    ) -> None:
         self.models = model_manager or ModelManager()
+        self.translator = translator or get_translation_service()
 
     def analyze_request(
         self,
         request_text: str,
         *,
         secondary_intent_threshold: float = 0.20,
+        source_lang: str = "auto",
+        auto_translate: bool = True,
+        include_bilingual_translation: bool = False,
     ) -> dict[str, Any]:
-        """Phân loại ý định chính/phụ và trích xuất thực thể từ yêu cầu tiếng Việt."""
+        """Phân loại ý định chính/phụ và trích xuất thực thể từ yêu cầu tiếng Việt / đa ngôn ngữ."""
         cleaned = validate_text_input(request_text, field_name="Yêu cầu du lịch", min_length=4)
         t0 = time.perf_counter()
+
+        # 0. Lớp dịch máy tách biệt (src/translator.py)
+        detected_lang = source_lang if source_lang != "auto" else "vi"
+        lang_confidence: float | None = None
+        analysis_text = cleaned
+        was_translated = False
+        bilingual_text: str | None = None
+        bilingual_target = "en"
+        translation_meta: dict[str, Any] | None = None
+
+        if auto_translate:
+            det = self.translator.detect_language(cleaned) if source_lang == "auto" else None
+            detected_lang = det.lang if det is not None else source_lang
+            lang_confidence = det.confidence if det is not None else None
+
+            if detected_lang != "vi":
+                tr_res = self.translator.translate(cleaned, src=detected_lang, dest="vi")
+                analysis_text = tr_res.translated_text
+                was_translated = True
+                bilingual_text = tr_res.translated_text
+                bilingual_target = "vi"
+                translation_meta = tr_res.to_dict()
+            elif include_bilingual_translation:
+                try:
+                    tr_en = self.translator.translate(cleaned, src="vi", dest="en")
+                    bilingual_text = tr_en.translated_text
+                    bilingual_target = "en"
+                    translation_meta = tr_en.to_dict()
+                except Exception as exc:
+                    translation_meta = {"error": str(exc), "provider": self.translator.primary.name}
 
         zs_pipe = self.models.zero_shot
 
@@ -166,7 +207,7 @@ class TravelRequestAnalyzer:
         intent_template = "Khách du lịch muốn được hỗ trợ {}."
 
         zs_full = zs_pipe(
-            cleaned,
+            analysis_text,
             candidate_labels=candidate_hypos,
             multi_label=False,
             hypothesis_template=intent_template,
@@ -177,7 +218,7 @@ class TravelRequestAnalyzer:
         }
 
         # Hỗ trợ câu yêu cầu ghép nhiều ý định (vd: Lên lịch trình + Gợi ý quán ăn)
-        clauses = segment_into_clauses(cleaned)
+        clauses = segment_into_clauses(analysis_text)
         if len(clauses) > 1:
             zs_clauses = zs_pipe(
                 clauses,
@@ -194,7 +235,7 @@ class TravelRequestAnalyzer:
                 intent_scores[top_key] = max(intent_scores[top_key], round(weight * top_sc, 4))
 
         # Hiệu chỉnh nhẹ với từ khóa hành động du lịch (ưu tiên mệnh đề mở đầu)
-        lowered_req = cleaned.lower()
+        lowered_req = analysis_text.lower()
         lead_clause = clauses[0].lower() if clauses else lowered_req
         for spec in USER_INTENTS:
             kw_matches = [
@@ -210,7 +251,7 @@ class TravelRequestAnalyzer:
                 bonus = min(0.50, 0.22 + 0.06 * (len(kw_matches) - 1) + lead_boost)
                 intent_scores[spec.key] = intent_scores.get(spec.key, 0.0) + bonus
 
-        if _CANCEL_CUES_RE.search(cleaned):
+        if _CANCEL_CUES_RE.search(analysis_text):
             intent_scores["modify_cancel_booking"] = intent_scores.get("modify_cancel_booking", 0.0) + 0.55
 
         total_score = sum(intent_scores.values()) or 1.0
@@ -234,8 +275,8 @@ class TravelRequestAnalyzer:
             r for r in intent_rows[1:] if r["confidence"] >= secondary_intent_threshold
         ]
 
-        # 2. Trích xuất thực thể du lịch tiếng Việt
-        all_entities = extract_vietnamese_travel_entities(cleaned)
+        # 2. Trích xuất thực thể du lịch
+        all_entities = extract_vietnamese_travel_entities(analysis_text)
         grouped_slots = {
             "locations": [e["text"] for e in all_entities if e["entity_group"] == "LOC"],
             "organizations": [e["text"] for e in all_entities if e["entity_group"] == "ORG"],
@@ -246,11 +287,26 @@ class TravelRequestAnalyzer:
         }
 
         assistant_reply = self._build_assistant_brief(primary_intent, secondary_intents, grouped_slots)
+        localized_reply: str | None = None
+        if auto_translate and detected_lang != "vi":
+            try:
+                localized_reply = self.translator.translate(
+                    assistant_reply, src="vi", dest=detected_lang
+                ).translated_text
+            except Exception:
+                localized_reply = None
+
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
         return {
             "text": cleaned,
-            "language": "vi",
+            "analysis_text": analysis_text,
+            "language": detected_lang,
+            "language_confidence": lang_confidence,
+            "was_translated_for_analysis": was_translated,
+            "bilingual_translation": bilingual_text,
+            "bilingual_target_lang": bilingual_target,
+            "translation_meta": translation_meta,
             "primary_intent": primary_intent,
             "secondary_intents": secondary_intents,
             "intents": intent_rows,
@@ -259,6 +315,7 @@ class TravelRequestAnalyzer:
             "entities_df": pd.DataFrame(all_entities),
             "structured_slots": grouped_slots,
             "assistant_brief": assistant_reply,
+            "localized_assistant_brief": localized_reply,
             "latency_ms": elapsed_ms,
         }
 

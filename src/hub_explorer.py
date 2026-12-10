@@ -7,7 +7,7 @@ from typing import Any
 import pandas as pd
 from huggingface_hub import HfApi, scan_cache_dir, snapshot_download
 
-from src.config import MODEL_REGISTRY
+from src.config import FALLBACK_TRANSLATION_MODELS, MODEL_REGISTRY
 
 
 def search_hub_models(
@@ -55,6 +55,29 @@ def get_model_catalog_table() -> pd.DataFrame:
                 "Ngôn ngữ hỗ trợ": spec.languages,
                 "Số tham số": spec.parameters,
                 "Dung lượng (MB)": spec.approx_size_mb,
+                "Lý do lựa chọn": spec.rationale,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def get_translation_models_table() -> pd.DataFrame:
+    """Trả về bảng thông tin các mô hình dịch cục bộ dự phòng (Helsinki-NLP Opus-MT)."""
+    try:
+        cache_info = scan_cache_dir()
+        cached_map = {repo.repo_id: round(repo.size_on_disk / (1024 * 1024), 1) for repo in cache_info.repos}
+    except Exception:
+        cached_map = {}
+
+    rows = []
+    for spec in FALLBACK_TRANSLATION_MODELS.values():
+        rows.append(
+            {
+                "Vai trò": spec.key,
+                "Tên mô hình (Repo ID)": spec.repo_id,
+                "Chiều dịch": spec.languages,
+                "Dung lượng ước tính (MB)": spec.approx_size_mb,
+                "Đã tải trong cache": spec.repo_id in cached_map,
                 "Lý do lựa chọn": spec.rationale,
             }
         )

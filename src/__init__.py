@@ -1,10 +1,14 @@
-"""Gói xử lý NLP tiếng Việt cho ứng dụng MyTravelHelper sử dụng mô hình mDeBERTa-v3"""
+"""Gói xử lý NLP đa ngôn ngữ cho MyTravelHelper (mDeBERTa-v3 + Google Translate / Fallback Opus-MT)."""
 
 from src.config import (
+    FALLBACK_TRANSLATION_MODELS,
     MODEL_REGISTRY,
     PRIMARY_MODEL_ID,
     REVIEW_TOPICS,
+    SAMPLE_MULTILINGUAL_REQUESTS,
+    SAMPLE_MULTILINGUAL_REVIEWS,
     SAMPLE_REVIEWS,
+    SAMPLE_TRANSLATION_PASSAGES,
     SAMPLE_USER_REQUESTS,
     TRAVEL_ASPECTS,
     USER_INTENTS,
@@ -13,13 +17,35 @@ from src.config import (
 from src.model_manager import ModelManager
 from src.request_analyzer import TravelRequestAnalyzer
 from src.review_analyzer import TravelReviewAnalyzer
+from src.translator import (
+    GoogleCloudTranslationBackend,
+    GoogleTransBackend,
+    LanguageDetectionResult,
+    LocalOpusMTFallbackBackend,
+    TranslationError,
+    TranslationResult,
+    TranslationService,
+    check_translation_changed,
+    detect_language,
+    detect_language_async,
+    get_translation_service,
+    swap_direction,
+    translate_text,
+    translate_text_async,
+    translate_with_metadata,
+    translate_with_metadata_async,
+)
 from src.validators import ValidationError, segment_into_clauses, validate_text_input, validate_threshold
 
 __all__ = [
+    "FALLBACK_TRANSLATION_MODELS",
     "MODEL_REGISTRY",
     "PRIMARY_MODEL_ID",
     "REVIEW_TOPICS",
+    "SAMPLE_MULTILINGUAL_REQUESTS",
+    "SAMPLE_MULTILINGUAL_REVIEWS",
     "SAMPLE_REVIEWS",
+    "SAMPLE_TRANSLATION_PASSAGES",
     "SAMPLE_USER_REQUESTS",
     "TRAVEL_ASPECTS",
     "USER_INTENTS",
@@ -27,6 +53,22 @@ __all__ = [
     "ModelManager",
     "TravelRequestAnalyzer",
     "TravelReviewAnalyzer",
+    "GoogleCloudTranslationBackend",
+    "GoogleTransBackend",
+    "LanguageDetectionResult",
+    "LocalOpusMTFallbackBackend",
+    "TranslationError",
+    "TranslationResult",
+    "TranslationService",
+    "check_translation_changed",
+    "detect_language",
+    "detect_language_async",
+    "get_translation_service",
+    "swap_direction",
+    "translate_text",
+    "translate_text_async",
+    "translate_with_metadata",
+    "translate_with_metadata_async",
     "ValidationError",
     "segment_into_clauses",
     "validate_text_input",

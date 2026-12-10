@@ -14,8 +14,12 @@ huggingface_cache/
 *.pt
 *.pth
 
-# Environment & secrets
+# Environment & secrets (NEVER submit API keys or GCP service account JSON files)
 .env
+.env.local
+*service-account*.json
+*credentials*.json
+gcp-key*.json
 .venv/
 venv/
 .streamlit/secrets.toml
@@ -24,3 +28,15 @@ venv/
 .DS_Store
 Thumbs.db
 .ipynb_checkpoints/
+
+# Local prompt / agent notes & submission archives (not part of repo submission)
+YeuCau.md
+AGENTS.md
+*.zip
+
+# Extra caches & IDE
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.vscode/

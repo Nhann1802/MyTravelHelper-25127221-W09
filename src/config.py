@@ -1,4 +1,4 @@
-"""Cấu hình trung tâm cho MyTravelHelper (Tiếng Việt — 1 mô hình mDeBERTa-v3 duy nhất)."""
+"""Cấu hình trung tâm cho MyTravelHelper (Đa ngôn ngữ Anh-Việt: mDeBERTa-v3 + Google Translate)."""
 
 from __future__ import annotations
 
@@ -38,6 +38,37 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
             "cảm xúc tiếng Việt, phân tích cảm xúc theo khía cạnh (ABSA), phân loại ý định và "
             "phát hiện chủ đề—chạy tốt trên CPU và cực kỳ an toàn trong giới hạn ~2,7 GB RAM "
             "của Streamlit Community Cloud."
+        ),
+    ),
+}
+
+FALLBACK_TRANSLATION_MODELS: dict[str, ModelSpec] = {
+    "opus_vi_en": ModelSpec(
+        key="opus_vi_en",
+        repo_id="Helsinki-NLP/opus-mt-vi-en",
+        pipeline_task="translation_vi_to_en",
+        hub_tag="translation",
+        languages="Tiếng Việt -> Tiếng Anh (vi -> en)",
+        parameters="~75M (MarianMT)",
+        approx_size_mb=289.0,
+        architecture="MarianMTModel (Transformer Seq2Seq)",
+        rationale=(
+            "Mô hình dịch cục bộ nhẹ dùng làm dự phòng (fallback) khi dịch vụ googletrans "
+            "bị giới hạn tốc độ (HTTP 403/429) hoặc mất kết nối mạng."
+        ),
+    ),
+    "opus_en_vi": ModelSpec(
+        key="opus_en_vi",
+        repo_id="Helsinki-NLP/opus-mt-en-vi",
+        pipeline_task="translation_en_to_vi",
+        hub_tag="translation",
+        languages="Tiếng Anh -> Tiếng Việt (en -> vi)",
+        parameters="~75M (MarianMT)",
+        approx_size_mb=289.0,
+        architecture="MarianMTModel (Transformer Seq2Seq)",
+        rationale=(
+            "Mô hình dịch cục bộ nhẹ chiều Anh -> Việt dùng làm fallback tự động cho "
+            "module src/translator.py khi không gọi được Google Translate."
         ),
     ),
 }
@@ -84,8 +115,8 @@ TRAVEL_ASPECTS: tuple[AspectSpec, ...] = (
         nli_label="giá cả, chi phí và mức độ đáng đồng tiền",
         keywords=(
             "giá", "giá cả", "mức giá", "chi phí", "đắt", "đắt đỏ", "mắc", "hơi đắt",
-            "quá đắt", "rẻ", "hợp lý", "bình dân", "phải chăng", "đáng tiền",
-            "phụ thu", "phí", "hoàn tiền", "tiền cọc",
+            "quá đắt", "giá quá cao", "giá cao", "rẻ", "hợp lý", "bình dân", "phải chăng",
+            "đáng tiền", "phụ thu", "phí", "hoàn tiền", "tiền cọc",
         ),
     ),
     AspectSpec(
@@ -95,7 +126,7 @@ TRAVEL_ASPECTS: tuple[AspectSpec, ...] = (
         nli_label="đồ ăn, bữa sáng buffet và nhà hàng ẩm thực",
         keywords=(
             "đồ ăn", "thức ăn", "bữa sáng", "ăn sáng", "bữa tối", "bữa trưa",
-            "buffet", "nhà hàng", "món ăn", "món", "ẩm thực", "cà phê", "hải sản",
+            "buffet", "tiệc tự chọn", "nhà hàng", "món ăn", "món", "ẩm thực", "cà phê", "hải sản",
             "ngon", "tươi ngon", "nhạt nhẽo", "nguội", "thực đơn", "quán ăn",
         ),
     ),
@@ -105,7 +136,7 @@ TRAVEL_ASPECTS: tuple[AspectSpec, ...] = (
         icon="✨",
         nli_label="sự sạch sẽ, dọn phòng và vệ sinh",
         keywords=(
-            "sạch", "sạch sẽ", "tinh tươm", "gọn gàng", "ngăn nắp", "bẩn", "dơ",
+            "sạch", "sạch sẽ", "không tì vết", "tinh tươm", "gọn gàng", "ngăn nắp", "bẩn", "dơ",
             "ố vàng", "bụi", "mùi hôi", "ẩm mốc", "hôi", "vệ sinh", "dọn phòng",
             "khăn tắm", "ga giường", "nhà vệ sinh",
         ),
@@ -345,4 +376,74 @@ SAMPLE_USER_REQUESTS: dict[str, str] = {
     "Hỏi thủ tục Visa & Thời tiết Hàn Quốc": (
         "Công dân Việt Nam đi du lịch Hàn Quốc vào tháng 10 có cần xin visa không, và thời tiết ở Seoul mùa thu như thế nào?"
     ),
+}
+
+SAMPLE_MULTILINGUAL_REVIEWS: dict[str, str] = {
+    **SAMPLE_REVIEWS,
+    "[English] Da Nang Beach Resort (Mixed Review)": (
+        "Our ocean-view room was spotless and spacious, and the reception staff were super friendly and helpful. "
+        "The beachfront location is very convenient for walking to the night market. "
+        "However, the breakfast buffet was overpriced with limited dishes, and the Wi-Fi in the room was terribly slow."
+    ),
+    "[English] Delayed Flight Experience (Negative)": (
+        "Terrible experience on my flight from Hanoi to Phu Quoc. The flight was delayed for 4 hours, "
+        "the airline staff were rude and unhelpful, and baggage fees were way too expensive."
+    ),
+    "[English] Hoi An Boutique Homestay (Positive)": (
+        "An unforgettable stay in Hoi An! The room was sparkling clean and quiet, "
+        "the host gave wonderful sightseeing tips, and the traditional breakfast was delicious at a very reasonable price."
+    ),
+}
+
+SAMPLE_MULTILINGUAL_REQUESTS: dict[str, str] = {
+    **SAMPLE_USER_REQUESTS,
+    "[English] Round-trip Flight Booking": (
+        "Please help me find a round-trip flight from Ho Chi Minh City to Da Nang with Vietnam Airlines "
+        "departing on May 15 for 2 adults under $150."
+    ),
+    "[English] Hanoi Old Quarter Hotel": (
+        "Recommend a quiet hotel near the Old Quarter in Hanoi from December 20 to December 24 "
+        "for a family of 4 with a budget around $60 per night."
+    ),
+    "[English] Cancel Hotel Reservation": (
+        "I need to cancel my hotel reservation under the name Nguyen Van An at Vinpearl Resort in Nha Trang "
+        "for next Friday and check if I can get a full refund."
+    ),
+}
+
+SAMPLE_TRANSLATION_PASSAGES: dict[str, dict[str, str]] = {
+    "VI -> EN: Đánh giá khu nghỉ dưỡng Đà Nẵng": {
+        "src": "vi",
+        "dest": "en",
+        "text": (
+            "Khu nghỉ dưỡng nằm sát bãi biển Mỹ Khê nên buổi sáng ngắm bình minh rất đẹp. "
+            "Phòng ốc rộng rãi, sạch sẽ và đội ngũ lễ tân hỗ trợ nhận phòng cực kỳ nhiệt tình. "
+            "Tuy nhiên, nhà hàng buffet buổi sáng có giá hơi cao so với số lượng món ăn."
+        ),
+    },
+    "EN -> VI: Quy định nhận/trả phòng khách sạn": {
+        "src": "en",
+        "dest": "vi",
+        "text": (
+            "Standard check-in time is 2:00 PM and check-out time is 12:00 PM noon. "
+            "Early check-in or late check-out may be arranged depending on room availability and may incur an additional fee. "
+            "Guests are kindly requested to present a valid passport or national ID card upon arrival."
+        ),
+    },
+    "VI -> EN: Lịch trình tham quan Hội An 2 ngày": {
+        "src": "vi",
+        "dest": "en",
+        "text": (
+            "Ngày 1: Khám phá Phố cổ Hội An, tham quan Chùa Cầu, thưởng thức cao lầu và thả hoa đăng trên sông Hoài vào buổi tối.\n\n"
+            "Ngày 2: Đạp xe ra làng rau Trà Quế, trải nghiệm thuyền thúng tại rừng dừa Bảy Mẫu và tắm biển An Bàng trước khi ra sân bay Đà Nẵng."
+        ),
+    },
+    "EN -> VI: Thông báo thị thực & nhập cảnh": {
+        "src": "en",
+        "dest": "vi",
+        "text": (
+            "Travelers holding a valid passport with at least six months of remaining validity can apply for an e-visa online "
+            "at least 7 business days before departure. Please keep a printed copy of your hotel reservation and return flight ticket ready for immigration inspection."
+        ),
+    },
 }

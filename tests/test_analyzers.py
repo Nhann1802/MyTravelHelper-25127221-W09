@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from src.config import PRIMARY_MODEL_ID, SAMPLE_REVIEWS, SAMPLE_USER_REQUESTS
-from src.hub_explorer import get_model_catalog_table, inspect_local_cache
+from src.config import (
+    PRIMARY_MODEL_ID,
+    SAMPLE_MULTILINGUAL_REQUESTS,
+    SAMPLE_MULTILINGUAL_REVIEWS,
+    SAMPLE_REVIEWS,
+    SAMPLE_USER_REQUESTS,
+)
+from src.hub_explorer import get_model_catalog_table, get_translation_models_table, inspect_local_cache
 from src.model_manager import ModelManager
 from src.request_analyzer import TravelRequestAnalyzer
 from src.review_analyzer import TravelReviewAnalyzer
@@ -107,3 +113,29 @@ def test_vietnamese_flight_and_cancel_entities(shared_manager: ModelManager) -> 
     assert any("Nguyễn Văn An" in p for p in c_slots["persons"])
     assert any("Vinpearl" in o for o in c_slots["organizations"])
     assert any("Nha Trang" in l for l in c_slots["locations"])
+
+
+def test_multilingual_english_review_and_request_via_translation(shared_manager: ModelManager) -> None:
+    review_analyzer = TravelReviewAnalyzer(shared_manager)
+    en_review = SAMPLE_MULTILINGUAL_REVIEWS["[English] Da Nang Beach Resort (Mixed Review)"]
+    rev_res = review_analyzer.analyze_review(en_review, auto_translate=True)
+
+    assert rev_res["language"] == "en"
+    assert rev_res["was_translated_for_analysis"] is True
+    assert rev_res["overall"]["label"] == "MIXED"
+    asp_map = {a["aspect_key"]: a["sentiment"] for a in rev_res["aspects"]}
+    assert asp_map.get("rooms") == "POSITIVE" or asp_map.get("cleanliness") == "POSITIVE"
+    assert asp_map.get("amenities") == "NEGATIVE"
+
+    req_analyzer = TravelRequestAnalyzer(shared_manager)
+    en_req = SAMPLE_MULTILINGUAL_REQUESTS["[English] Round-trip Flight Booking"]
+    req_res = req_analyzer.analyze_request(en_req, auto_translate=True)
+
+    assert req_res["language"] == "en"
+    assert req_res["was_translated_for_analysis"] is True
+    assert req_res["primary_intent"]["intent_key"] == "flight_booking"
+    assert req_res["localized_assistant_brief"] is not None
+    assert len(req_res["entities"]) >= 2
+
+    fb_table = get_translation_models_table()
+    assert len(fb_table) == 2

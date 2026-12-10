@@ -1,4 +1,4 @@
-"""Phân tích cảm xúc, cảm xúc theo khía cạnh (ABSA) và phát hiện chủ đề đánh giá du lịch tiếng Việt."""
+"""Phân tích cảm xúc, cảm xúc theo khía cạnh (ABSA) và phát hiện chủ đề đánh giá du lịch đa ngôn ngữ."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pandas as pd
 
 from src.config import REVIEW_TOPICS, TRAVEL_ASPECTS
 from src.model_manager import ModelManager
+from src.translator import TranslationService, get_translation_service
 from src.validators import segment_into_clauses, validate_text_input, validate_threshold
 
 _ASPECT_TO_TOPIC_KEY: dict[str, str] = {
@@ -73,10 +74,15 @@ def _parse_nli_sentiment(zs_result: dict[str, Any]) -> dict[str, Any]:
 
 
 class TravelReviewAnalyzer:
-    """Phân tích đánh giá du lịch tiếng Việt bằng duy nhất mô hình mDeBERTa-v3-base-xnli."""
+    """Phân tích đánh giá du lịch đa ngôn ngữ (dịch tách lớp qua src/translator.py + mDeBERTa-v3)."""
 
-    def __init__(self, model_manager: ModelManager | None = None) -> None:
+    def __init__(
+        self,
+        model_manager: ModelManager | None = None,
+        translator: TranslationService | None = None,
+    ) -> None:
         self.models = model_manager or ModelManager()
+        self.translator = translator or get_translation_service()
 
     def analyze_review(
         self,
@@ -84,18 +90,52 @@ class TravelReviewAnalyzer:
         *,
         aspect_threshold: float = 0.28,
         topic_threshold: float = 0.22,
+        source_lang: str = "auto",
+        auto_translate: bool = True,
+        include_bilingual_translation: bool = False,
     ) -> dict[str, Any]:
-        """Thực thi pipeline đầy đủ: Cảm xúc tổng thể + ABSA + Phát hiện chủ đề (Tiếng Việt)."""
+        """Thực thi pipeline đầy đủ: Phát hiện ngôn ngữ & Dịch -> Cảm xúc tổng thể + ABSA + Chủ đề."""
         cleaned = validate_text_input(review_text, field_name="Nội dung đánh giá", min_length=5)
         aspect_thresh = validate_threshold(aspect_threshold, name="aspect_threshold")
         topic_thresh = validate_threshold(topic_threshold, name="topic_threshold")
 
         t0 = time.perf_counter()
-        clauses = segment_into_clauses(cleaned)
+
+        # 0. Lớp dịch máy tách biệt (src/translator.py) hỗ trợ đa ngôn ngữ Anh <-> Việt
+        detected_lang = source_lang if source_lang != "auto" else "vi"
+        lang_confidence: float | None = None
+        analysis_text = cleaned
+        was_translated = False
+        bilingual_text: str | None = None
+        bilingual_target = "en"
+        translation_meta: dict[str, Any] | None = None
+
+        if auto_translate:
+            det = self.translator.detect_language(cleaned) if source_lang == "auto" else None
+            detected_lang = det.lang if det is not None else source_lang
+            lang_confidence = det.confidence if det is not None else None
+
+            if detected_lang != "vi":
+                tr_res = self.translator.translate(cleaned, src=detected_lang, dest="vi")
+                analysis_text = tr_res.translated_text
+                was_translated = True
+                bilingual_text = tr_res.translated_text
+                bilingual_target = "vi"
+                translation_meta = tr_res.to_dict()
+            elif include_bilingual_translation:
+                try:
+                    tr_en = self.translator.translate(cleaned, src="vi", dest="en")
+                    bilingual_text = tr_en.translated_text
+                    bilingual_target = "en"
+                    translation_meta = tr_en.to_dict()
+                except Exception as exc:
+                    translation_meta = {"error": str(exc), "provider": self.translator.primary.name}
+
+        clauses = segment_into_clauses(analysis_text)
         zs_pipe = self.models.zero_shot
 
         # 1. Phân tích cảm xúc tổng thể & từng mệnh đề (Zero-Shot NLI trên mDeBERTa-v3)
-        batch_texts = [cleaned] + clauses
+        batch_texts = [analysis_text] + clauses
         sent_results = zs_pipe(
             batch_texts,
             candidate_labels=_SENTIMENT_LABELS,
@@ -142,7 +182,7 @@ class TravelReviewAnalyzer:
         topic_nli_labels = list(topic_nli_to_spec.keys())
 
         doc_topics_raw = zs_pipe(
-            cleaned,
+            analysis_text,
             candidate_labels=topic_nli_labels,
             multi_label=False,
             hypothesis_template="Đánh giá du lịch này nói về {}.",
@@ -277,7 +317,7 @@ class TravelReviewAnalyzer:
 
         topic_rows: list[dict[str, Any]] = []
         for spec in REVIEW_TOPICS:
-            kw_hits = _contains_keyword(cleaned, spec.keywords)
+            kw_hits = _contains_keyword(analysis_text, spec.keywords)
             raw_nli = topic_max_scores.get(spec.key, 0.0)
             final_score = min(0.99, raw_nli + (0.25 if kw_hits else 0.0))
             detected = final_score >= topic_thresh
@@ -299,7 +339,13 @@ class TravelReviewAnalyzer:
 
         return {
             "text": cleaned,
-            "language": "vi",
+            "analysis_text": analysis_text,
+            "language": detected_lang,
+            "language_confidence": lang_confidence,
+            "was_translated_for_analysis": was_translated,
+            "bilingual_translation": bilingual_text,
+            "bilingual_target_lang": bilingual_target,
+            "translation_meta": translation_meta,
             "overall": {
                 "label": overall_label,
                 "document_label": doc_sent["label"],
@@ -326,8 +372,9 @@ class TravelReviewAnalyzer:
         *,
         aspect_threshold: float = 0.28,
         topic_threshold: float = 0.22,
+        auto_translate: bool = True,
     ) -> dict[str, Any]:
-        """Phân tích hàng loạt nhiều bài đánh giá du lịch tiếng Việt."""
+        """Phân tích hàng loạt nhiều bài đánh giá du lịch đa ngôn ngữ (Tiếng Việt / Tiếng Anh / ...)."""
         valid_reviews = [r.strip() for r in reviews if isinstance(r, str) and len(r.strip()) >= 5]
         if not valid_reviews:
             raise ValueError("Danh sách phải có ít nhất 1 đánh giá hợp lệ (>= 5 ký tự).")
@@ -337,6 +384,8 @@ class TravelReviewAnalyzer:
                 rev,
                 aspect_threshold=aspect_threshold,
                 topic_threshold=topic_threshold,
+                auto_translate=auto_translate,
+                include_bilingual_translation=False,
             )
             for rev in valid_reviews
         ]
@@ -350,6 +399,7 @@ class TravelReviewAnalyzer:
             summary_rows.append(
                 {
                     "STT": idx,
+                    "Ngôn ngữ": res["language"],
                     "Trích đoạn": res["text"][:80] + ("..." if len(res["text"]) > 80 else ""),
                     "Cảm xúc": ov["label"],
                     "Điểm cực tính": ov["net_sentiment_score"],

@@ -7,3 +7,7 @@ pandas>=2.2.0
 plotly>=5.22.0
 matplotlib>=3.8.0
 pytest>=8.0.0
+googletrans>=4.0.2
+python-dotenv>=1.0.0
+sentencepiece>=0.2.0
+sacremoses>=0.1.0

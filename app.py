@@ -1,4 +1,4 @@
-"""MyTravelHelper — Trợ lý Du lịch AI Tiếng Việt sử dụng duy nhất mô hình mDeBERTa-v3 cục bộ."""
+"""MyTravelHelper — Trợ lý Du lịch AI Đa ngôn ngữ (mDeBERTa-v3 + Google Translate / Fallback Opus-MT)."""
 
 from __future__ import annotations
 
@@ -11,15 +11,35 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from src.config import PRIMARY_MODEL_ID, SAMPLE_REVIEWS, SAMPLE_USER_REQUESTS
-from src.hub_explorer import get_model_catalog_table, inspect_local_cache, search_hub_models
+from src.config import (
+    PRIMARY_MODEL_ID,
+    SAMPLE_MULTILINGUAL_REQUESTS,
+    SAMPLE_MULTILINGUAL_REVIEWS,
+    SAMPLE_TRANSLATION_PASSAGES,
+)
+from src.hub_explorer import (
+    get_model_catalog_table,
+    get_translation_models_table,
+    inspect_local_cache,
+    search_hub_models,
+)
 from src.model_manager import ModelManager
 from src.request_analyzer import TravelRequestAnalyzer
 from src.review_analyzer import TravelReviewAnalyzer
+from src.translator import (
+    MAX_GOOGLETRANS_CHARS,
+    TranslationError,
+    TranslationService,
+    format_language_name,
+    get_cloud_translation_config_status,
+    get_googletrans_package_version,
+    get_translation_service,
+    swap_direction,
+)
 from src.validators import ValidationError
 
 st.set_page_config(
-    page_title="MyTravelHelper — Trợ lý Du lịch AI Tiếng Việt",
+    page_title="MyTravelHelper — Trợ lý Du lịch AI Đa ngôn ngữ",
     page_icon="🧭",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -57,6 +77,29 @@ CUSTOM_CSS = """
         font-size: 0.86rem;
         font-weight: 600;
     }
+    .lang-pill {
+        display: inline-block;
+        background: #ECFDF5;
+        color: #065F46;
+        border: 1px solid #A7F3D0;
+        border-radius: 999px;
+        padding: 0.22rem 0.72rem;
+        margin-right: 0.4rem;
+        font-size: 0.84rem;
+        font-weight: 600;
+    }
+    .translation-box {
+        background: #F8FAFC;
+        border-left: 4px solid #2563EB;
+        border-top: 1px solid #E2E8F0;
+        border-right: 1px solid #E2E8F0;
+        border-bottom: 1px solid #E2E8F0;
+        border-radius: 8px;
+        padding: 0.85rem 1.05rem;
+        margin: 0.65rem 0 1rem 0;
+        color: #1E293B;
+        font-size: 0.94rem;
+    }
     .entity-box {
         background: #F8FAFC;
         border: 1px solid #E2E8F0;
@@ -78,6 +121,13 @@ CUSTOM_CSS = """
 </style>
 """
 
+PROVIDER_OPTIONS: dict[str, tuple[str, bool]] = {
+    "Google Translate miễn phí (googletrans 4.x + Fallback Opus-MT)": ("googletrans", True),
+    "Google Translate miễn phí (chỉ googletrans 4.x)": ("googletrans", False),
+    "Mô hình dịch cục bộ (Helsinki-NLP Opus-MT)": ("local_opus_mt", False),
+    "Google Cloud Translation API (.env + Fallback Opus-MT)": ("google_cloud", True),
+}
+
 
 @st.cache_resource(show_spinner="Đang tải mô hình mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 trên CPU...")
 def get_cached_model_manager() -> ModelManager:
@@ -87,8 +137,14 @@ def get_cached_model_manager() -> ModelManager:
     return manager
 
 
+@st.cache_resource
+def get_cached_translator(provider: str, enable_fallback: bool) -> TranslationService:
+    """Tạo và lưu bộ nhớ đệm dịch vụ dịch máy theo cấu hình người dùng."""
+    return get_translation_service(provider, enable_fallback=enable_fallback)
+
+
 def render_highlighted_entities_html(text: str, entities: list[dict[str, Any]]) -> str:
-    """Hiển thị văn bản tiếng Việt với các thực thể du lịch được tô màu an toàn."""
+    """Hiển thị văn bản với các thực thể du lịch được tô màu an toàn."""
     if not entities:
         return f'<div class="entity-box">{html.escape(text)}</div>'
 
@@ -115,6 +171,41 @@ def render_highlighted_entities_html(text: str, entities: list[dict[str, Any]]) 
 
     pieces.append(html.escape(text[cursor:]))
     return f'<div class="entity-box">{"".join(pieces)}</div>'
+
+
+def render_translation_banner(res: dict[str, Any]) -> None:
+    """Hiển thị nhãn ngôn ngữ phát hiện và bản dịch song ngữ Anh <-> Việt."""
+    lang = res.get("language", "vi")
+    lang_label = format_language_name(lang)
+    meta = res.get("translation_meta") or {}
+    provider = meta.get("provider", "direct")
+    fb_badge = " (Fallback cục bộ)" if meta.get("used_fallback") else ""
+
+    pills = f'<span class="lang-pill">🌐 Ngôn ngữ đầu vào: {html.escape(lang_label)}</span>'
+    if res.get("was_translated_for_analysis"):
+        pills += (
+            f'<span class="lang-pill">🔄 Đã dịch sang Tiếng Việt qua '
+            f'{html.escape(str(provider))}{fb_badge}</span>'
+        )
+    elif res.get("bilingual_translation"):
+        pills += (
+            f'<span class="lang-pill">🔄 Bản dịch Tiếng Anh tham khảo qua '
+            f'{html.escape(str(provider))}{fb_badge}</span>'
+        )
+    st.markdown(pills, unsafe_allow_html=True)
+
+    bilingual = res.get("bilingual_translation")
+    if bilingual:
+        title = (
+            "Bản dịch sang Tiếng Việt (dùng cho pipeline phân tích NLP):"
+            if res.get("was_translated_for_analysis")
+            else "Bản dịch song ngữ sang Tiếng Anh (hỗ trợ nhân viên/đối tác quốc tế):"
+        )
+        st.markdown(
+            f'<div class="translation-box"><strong>🌐 {title}</strong><br>'
+            f"{html.escape(bilingual)}</div>",
+            unsafe_allow_html=True,
+        )
 
 
 def build_aspect_chart(aspects_df: pd.DataFrame) -> go.Figure:
@@ -203,10 +294,12 @@ def main() -> None:
     st.markdown(
         f"""
         <div class="hero-card">
-            <h1>🧭 MyTravelHelper — Trợ lý Du lịch AI Tiếng Việt</h1>
+            <h1>🧭 MyTravelHelper — Trợ lý Du lịch AI Đa ngôn ngữ (Anh ↔ Việt)</h1>
             <p>
-                Sử dụng duy nhất 1 mô hình Hugging Face cục bộ trên CPU (<code>{PRIMARY_MODEL_ID}</code>, ~532 MB):
-                Phân tích Cảm xúc &amp; Khía cạnh (ABSA) • Phát hiện Chủ đề • Phân loại Ý định &amp; Trích xuất Thực thể
+                Nâng cấp tuần 09 với module dịch tách biệt (<code>src/translator.py</code>: Google Translate
+                <code>googletrans</code> 4.x + fallback <code>Helsinki-NLP/opus-mt</code>) kết hợp
+                <code>{PRIMARY_MODEL_ID}</code> trên CPU: Cảm xúc &amp; ABSA • Phát hiện Chủ đề •
+                Ý định &amp; Thực thể • Dịch đoạn văn Anh ↔ Việt
             </p>
         </div>
         """,
@@ -215,17 +308,33 @@ def main() -> None:
 
     if "history" not in st.session_state:
         st.session_state["history"] = []
+    if "tr_src" not in st.session_state:
+        st.session_state["tr_src"] = "vi"
+    if "tr_dest" not in st.session_state:
+        st.session_state["tr_dest"] = "en"
+    if "tr_input_text" not in st.session_state:
+        first_passage = next(iter(SAMPLE_TRANSLATION_PASSAGES.values()))
+        st.session_state["tr_input_text"] = first_passage["text"]
 
     manager = get_cached_model_manager()
-    review_analyzer = TravelReviewAnalyzer(manager)
-    request_analyzer = TravelRequestAnalyzer(manager)
 
     with st.sidebar:
-        st.header("⚙️ Cấu hình Mô hình")
+        st.header("⚙️ Cấu hình Mô hình & Dịch máy")
         status = manager.runtime_status()
         st.success(f"Thiết bị: **{status['device']}** (`torch {status['torch_version']}`)")
-        st.caption(f"Mô hình: `{status['model_id']}`")
+        st.caption(f"NLP: `{status['model_id']}`")
+        st.caption(f"Google Translate: `googletrans {get_googletrans_package_version()}`")
 
+        selected_provider_label = st.selectbox(
+            "Dịch vụ Dịch máy (`src/translator.py`):",
+            options=list(PROVIDER_OPTIONS.keys()),
+            index=0,
+        )
+        provider_key, enable_fallback = PROVIDER_OPTIONS[selected_provider_label]
+        auto_translate = st.checkbox("Tự động nhận diện & dịch đa ngôn ngữ", value=True)
+        include_bilingual = st.checkbox("Hiển thị bản dịch song ngữ Anh ↔ Việt", value=True)
+
+        st.divider()
         aspect_threshold = st.slider(
             "Ngưỡng Khía cạnh (ABSA)",
             min_value=0.15,
@@ -250,7 +359,7 @@ def main() -> None:
 
         st.divider()
         st.subheader("📜 Lịch sử phiên làm việc")
-        st.metric("Số lượt phân tích", len(st.session_state["history"]))
+        st.metric("Số lượt xử lý", len(st.session_state["history"]))
         if st.session_state["history"]:
             st.download_button(
                 "⬇️ Xuất nhật ký (JSON)",
@@ -263,56 +372,71 @@ def main() -> None:
                 st.session_state["history"] = []
                 st.rerun()
 
-    tab_review, tab_request, tab_batch, tab_models = st.tabs(
+    translator_service = get_cached_translator(provider_key, enable_fallback)
+    review_analyzer = TravelReviewAnalyzer(manager, translator_service)
+    request_analyzer = TravelRequestAnalyzer(manager, translator_service)
+
+    tab_review, tab_request, tab_translate, tab_batch, tab_models = st.tabs(
         [
             "⭐ Đánh giá, Khía cạnh & Chủ đề",
             "🧳 Ý định & Thực thể Du lịch",
+            "🌐 Dịch Văn bản Anh ↔ Việt",
             "📊 Phân tích Hàng loạt",
-            "🤗 Mô hình & Bộ nhớ đệm",
+            "🤗 Mô hình & Dịch vụ Dịch",
         ]
     )
 
-    # --- TAB 1: PHÂN TÍCH ĐÁNH GIÁ, KHÍA CẠNH (ABSA) & CHỦ ĐỀ ---
+    # --- TAB 1: PHÂN TÍCH ĐÁNH GIÁ, KHÍA CẠNH (ABSA) & CHỦ ĐỀ (ĐA NGÔN NGỮ) ---
     with tab_review:
-        st.subheader("Phân tích Đánh giá Du lịch Tiếng Việt (Cảm xúc + ABSA + Chủ đề)")
+        st.subheader("Phân tích Đánh giá Du lịch Đa ngôn ngữ (Cảm xúc + ABSA + Chủ đề)")
+        st.caption(
+            "Hỗ trợ nhập trực tiếp **Tiếng Việt**, **Tiếng Anh** hoặc các ngôn ngữ khác — "
+            "hệ thống tự động phát hiện ngôn ngữ và dịch qua module tách biệt `src/translator.py`."
+        )
         custom_lbl = "(Tự nhập văn bản)"
-        preset_options = [custom_lbl] + list(SAMPLE_REVIEWS.keys())
+        preset_options = [custom_lbl] + list(SAMPLE_MULTILINGUAL_REVIEWS.keys())
         chosen_preset = st.selectbox(
-            "Chọn bài đánh giá mẫu hoặc tự nhập:",
+            "Chọn bài đánh giá mẫu (Tiếng Việt / Tiếng Anh) hoặc tự nhập:",
             options=preset_options,
             index=1,
         )
-        default_review = SAMPLE_REVIEWS[chosen_preset] if chosen_preset != custom_lbl else ""
+        default_review = SAMPLE_MULTILINGUAL_REVIEWS[chosen_preset] if chosen_preset != custom_lbl else ""
         review_input = st.text_area(
             "Nhập nội dung đánh giá khách sạn, resort, chuyến bay hoặc nhà hàng:",
             value=default_review,
             height=130,
-            placeholder="Ví dụ: Phòng hướng biển rất sạch sẽ và nhân viên thân thiện, tuy nhiên buffet sáng hơi đắt...",
+            placeholder="Ví dụ: Phòng hướng biển rất sạch sẽ... hoặc The ocean-view room was spotless...",
         )
 
         if st.button("🔍 Phân tích Đánh giá", type="primary"):
             try:
-                with st.spinner("Đang phân tích bằng mDeBERTa-v3 trên CPU..."):
+                with st.spinner("Đang nhận diện ngôn ngữ, dịch máy và phân tích bằng mDeBERTa-v3..."):
                     res = review_analyzer.analyze_review(
                         review_input,
                         aspect_threshold=aspect_threshold,
                         topic_threshold=topic_threshold,
+                        auto_translate=auto_translate,
+                        include_bilingual_translation=include_bilingual,
                     )
                 st.session_state["last_review_result"] = res
                 st.session_state["history"].append(
                     {
                         "loai": "danh_gia",
+                        "ngon_ngu": res["language"],
                         "van_ban": res["text"],
+                        "ban_dich": res.get("bilingual_translation"),
                         "tong_quan": res["overall"],
                         "khia_canh": res["aspects"],
                         "chu_de": [t["topic_label"] for t in res["detected_topics"]],
                     }
                 )
-            except ValidationError as exc:
+            except (ValidationError, TranslationError) as exc:
                 st.error(str(exc))
 
         if "last_review_result" in st.session_state:
             res = st.session_state["last_review_result"]
+            render_translation_banner(res)
+
             ov = res["overall"]
             label_vi = {
                 "POSITIVE": "🟢 TÍCH CỰC",
@@ -362,45 +486,54 @@ def main() -> None:
             with st.expander("🔎 Xem chi tiết tách mệnh đề (Clause Segmentation)"):
                 st.dataframe(pd.DataFrame(res["clauses"]), width="stretch", hide_index=True)
 
-    # --- TAB 2: PHÂN LOẠI Ý ĐỊNH & TRÍCH XUẤT THỰC THỂ ---
+    # --- TAB 2: PHÂN LOẠI Ý ĐỊNH & TRÍCH XUẤT THỰC THỂ (ĐA NGÔN NGỮ) ---
     with tab_request:
-        st.subheader("Hiểu Yêu cầu Du khách (Phân loại Ý định + Trích xuất Thực thể)")
+        st.subheader("Hiểu Yêu cầu Du khách Đa ngôn ngữ (Ý định + Thực thể)")
+        st.caption(
+            "Hỗ trợ yêu cầu bằng **Tiếng Việt** hoặc **Tiếng Anh / đa ngôn ngữ**. "
+            "Khi đầu vào là Tiếng Anh, hệ thống tự động dịch để trích xuất thực thể và phản hồi song ngữ."
+        )
         custom_req_lbl = "(Tự nhập yêu cầu)"
-        req_presets = [custom_req_lbl] + list(SAMPLE_USER_REQUESTS.keys())
+        req_presets = [custom_req_lbl] + list(SAMPLE_MULTILINGUAL_REQUESTS.keys())
         chosen_req_preset = st.selectbox(
-            "Chọn yêu cầu du lịch mẫu hoặc tự nhập:",
+            "Chọn yêu cầu du lịch mẫu (Tiếng Việt / Tiếng Anh) hoặc tự nhập:",
             options=req_presets,
             index=1,
         )
-        default_req = SAMPLE_USER_REQUESTS[chosen_req_preset] if chosen_req_preset != custom_req_lbl else ""
+        default_req = SAMPLE_MULTILINGUAL_REQUESTS[chosen_req_preset] if chosen_req_preset != custom_req_lbl else ""
         req_input = st.text_area(
-            "Nhập câu hỏi hoặc yêu cầu hỗ trợ du lịch bằng tiếng Việt:",
+            "Nhập câu hỏi hoặc yêu cầu hỗ trợ du lịch:",
             value=default_req,
             height=110,
-            placeholder="Ví dụ: Tìm giúp mình vé máy bay khứ hồi từ TP. Hồ Chí Minh đi Đà Nẵng ngày 15/5...",
+            placeholder="Ví dụ: Tìm vé máy bay đi Đà Nẵng... hoặc Book a flight to Da Nang...",
         )
 
         if st.button("🧭 Phân tích Yêu cầu", type="primary"):
             try:
-                with st.spinner("Đang phân loại ý định và trích xuất thực thể..."):
+                with st.spinner("Đang nhận diện ngôn ngữ, phân loại ý định và trích xuất thực thể..."):
                     q_res = request_analyzer.analyze_request(
                         req_input,
                         secondary_intent_threshold=secondary_intent_threshold,
+                        auto_translate=auto_translate,
+                        include_bilingual_translation=include_bilingual,
                     )
                 st.session_state["last_request_result"] = q_res
                 st.session_state["history"].append(
                     {
                         "loai": "yeu_cau",
+                        "ngon_ngu": q_res["language"],
                         "van_ban": q_res["text"],
                         "y_dinh_chinh": q_res["primary_intent"]["intent_label"],
                         "thuc_the": [(e["text"], e["entity_group"]) for e in q_res["entities"]],
                     }
                 )
-            except ValidationError as exc:
+            except (ValidationError, TranslationError) as exc:
                 st.error(str(exc))
 
         if "last_request_result" in st.session_state:
             q_res = st.session_state["last_request_result"]
+            render_translation_banner(q_res)
+
             prim = q_res["primary_intent"]
             secs = q_res["secondary_intents"]
 
@@ -416,14 +549,21 @@ def main() -> None:
                 )
 
             st.markdown(
-                f'<div class="assistant-brief"><strong>🤖 Đề xuất Hành động của Trợ lý AI:</strong><br>'
+                f'<div class="assistant-brief"><strong>🤖 Đề xuất Hành động của Trợ lý AI (Tiếng Việt):</strong><br>'
                 f'{html.escape(q_res["assistant_brief"])}</div>',
                 unsafe_allow_html=True,
             )
+            if q_res.get("localized_assistant_brief"):
+                orig_lang_name = format_language_name(q_res["language"])
+                st.markdown(
+                    f'<div class="translation-box"><strong>💬 Phản hồi dịch sang {html.escape(orig_lang_name)}:</strong><br>'
+                    f'{html.escape(q_res["localized_assistant_brief"])}</div>',
+                    unsafe_allow_html=True,
+                )
 
             st.markdown("#### ✨ Đánh dấu Thực thể & Tham số Du lịch")
             st.markdown(
-                render_highlighted_entities_html(q_res["text"], q_res["entities"]),
+                render_highlighted_entities_html(q_res["analysis_text"], q_res["entities"]),
                 unsafe_allow_html=True,
             )
 
@@ -444,17 +584,171 @@ def main() -> None:
                 else:
                     st.info("Không phát hiện thực thể du lịch nào trong câu yêu cầu.")
 
-    # --- TAB 3: PHÂN TÍCH HÀNG LOẠT ---
-    with tab_batch:
-        st.subheader("Phân tích Hàng loạt Đánh giá Du lịch (Tính năng mở rộng)")
+    # --- TAB 3: DỊCH ĐOẠN VĂN BẢN ANH <-> VIỆT CÓ ĐẢO CHIỀU (ADVANCED TASK 4) ---
+    with tab_translate:
+        st.subheader("🌐 Dịch Đoạn Văn Du lịch Anh ↔ Việt (Hỗ trợ Đảo chiều)")
         st.caption(
-            "Dán nhiều bài đánh giá (mỗi dòng 1 đánh giá) hoặc tải lên tệp CSV có cột `review` / `danh_gia` "
-            "để tổng hợp mức độ hài lòng theo khía cạnh và tỷ lệ chủ đề."
+            "Dịch đoạn văn du lịch (đánh giá, lịch trình, quy định khách sạn, thông báo thị thực...) "
+            "giữa Tiếng Anh và Tiếng Việt với nút **Đảo chiều nhanh** và cơ chế tự động chia đoạn / fallback cục bộ."
+        )
+
+        def _load_sample_passage() -> None:
+            chosen_key = st.session_state.get("tr_passage_choice")
+            if chosen_key in SAMPLE_TRANSLATION_PASSAGES:
+                chosen_p = SAMPLE_TRANSLATION_PASSAGES[chosen_key]
+                st.session_state["tr_src"] = chosen_p["src"]
+                st.session_state["tr_dest"] = chosen_p["dest"]
+                st.session_state["tr_input_text"] = chosen_p["text"]
+                st.session_state.pop("last_translation_result", None)
+
+        def _swap_translation_direction() -> None:
+            new_src, new_dest = swap_direction(
+                st.session_state.get("tr_src", "vi"),
+                st.session_state.get("tr_dest", "en"),
+            )
+            st.session_state["tr_src"] = new_src
+            st.session_state["tr_dest"] = new_dest
+            last_tr_obj = st.session_state.get("last_translation_result")
+            if last_tr_obj and getattr(last_tr_obj, "translated_text", ""):
+                st.session_state["tr_input_text"] = last_tr_obj.translated_text
+                st.session_state.pop("last_translation_result", None)
+
+        # Chọn đoạn văn mẫu
+        preset_col, load_col = st.columns([3.0, 1.0])
+        preset_col.selectbox(
+            "Chọn đoạn văn du lịch mẫu:",
+            options=list(SAMPLE_TRANSLATION_PASSAGES.keys()),
+            key="tr_passage_choice",
+        )
+        load_col.write("")
+        load_col.write("")
+        load_col.button("📥 Nạp mẫu", width="stretch", on_click=_load_sample_passage)
+
+        # Thanh chọn chiều dịch + nút Đảo chiều (Swap Direction)
+        dir_c1, dir_swap, dir_c2 = st.columns([2.2, 1.0, 2.2])
+        src_options = ["vi", "en", "auto"]
+        dest_options = ["en", "vi"]
+
+        with dir_c1:
+            st.selectbox(
+                "Ngôn ngữ nguồn:",
+                options=src_options,
+                format_func=format_language_name,
+                key="tr_src",
+            )
+
+        with dir_c2:
+            st.selectbox(
+                "Ngôn ngữ đích:",
+                options=dest_options,
+                format_func=format_language_name,
+                key="tr_dest",
+            )
+
+        with dir_swap:
+            st.write("")
+            st.write("")
+            st.button(
+                "⇄ Đảo chiều",
+                width="stretch",
+                help="Đảo chiều dịch Anh ↔ Việt",
+                on_click=_swap_translation_direction,
+            )
+
+        # Đảm bảo không trùng nguồn-đích khi người dùng chọn thủ công
+        if st.session_state["tr_src"] != "auto" and st.session_state["tr_src"] == st.session_state["tr_dest"]:
+            st.warning("Ngôn ngữ nguồn và đích đang trùng nhau — hãy bấm **⇄ Đảo chiều** hoặc chọn ngôn ngữ đích khác.")
+
+        in_col, out_col = st.columns(2)
+        with in_col:
+            source_passage = st.text_area(
+                f"Văn bản nguồn ({format_language_name(st.session_state['tr_src'])}):",
+                height=210,
+                key="tr_input_text",
+                placeholder="Nhập đoạn văn Tiếng Việt hoặc Tiếng Anh cần dịch...",
+            )
+            char_count = len(source_passage)
+            st.caption(
+                f"Độ dài: **{char_count:,} / {MAX_GOOGLETRANS_CHARS:,}** ký tự "
+                f"(văn bản dài sẽ tự động được chia đoạn an toàn)."
+            )
+
+            translate_clicked = st.button("🌐 Dịch văn bản", type="primary", width="stretch")
+
+        if translate_clicked:
+            if not source_passage.strip():
+                st.error("Vui lòng nhập đoạn văn cần dịch.")
+            else:
+                try:
+                    with st.spinner("Đang dịch qua module src/translator.py..."):
+                        tr_result = translator_service.translate(
+                            source_passage,
+                            src=st.session_state["tr_src"],
+                            dest=st.session_state["tr_dest"],
+                        )
+                    st.session_state["last_translation_result"] = tr_result
+                    st.session_state["history"].append(
+                        {
+                            "loai": "dich_van_ban",
+                            "chieu": f"{tr_result.detected_lang} -> {tr_result.dest_lang}",
+                            "nha_cung_cap": tr_result.provider,
+                            "dung_fallback": tr_result.used_fallback,
+                            "ban_goc": tr_result.original_text[:120],
+                            "ban_dich": tr_result.translated_text[:120],
+                        }
+                    )
+                except (TranslationError, ValueError) as exc:
+                    st.error(f"Lỗi dịch văn bản: {exc}")
+
+        with out_col:
+            last_tr = st.session_state.get("last_translation_result")
+            output_value = last_tr.translated_text if last_tr else ""
+            st.text_area(
+                f"Kết quả dịch ({format_language_name(st.session_state['tr_dest'])}):",
+                value=output_value,
+                height=210,
+                disabled=False,
+                key="tr_output_area",
+            )
+            if last_tr:
+                tm1, tm2, tm3 = st.columns(3)
+                tm1.metric("Chiều dịch", f"{last_tr.detected_lang.upper()} → {last_tr.dest_lang.upper()}")
+                tm2.metric("Dịch vụ", last_tr.provider)
+                tm3.metric("Thời gian", f"{last_tr.latency_ms} ms")
+
+                if last_tr.actually_translated:
+                    st.success(
+                        f"✅ Đã xác nhận văn bản đã được dịch thực sự ({last_tr.chunks} đoạn)."
+                        + (f" Đã tự động dùng fallback do: {last_tr.fallback_reason}" if last_tr.used_fallback else "")
+                    )
+                else:
+                    st.info("ℹ️ Văn bản đầu vào trùng ngôn ngữ đích hoặc không có từ ngữ cần dịch.")
+
+                st.download_button(
+                    "⬇️ Tải bản dịch (.txt)",
+                    data=last_tr.translated_text.encode("utf-8"),
+                    file_name=f"mytravelhelper_translation_{last_tr.detected_lang}_to_{last_tr.dest_lang}.txt",
+                    mime="text/plain",
+                    width="stretch",
+                )
+
+    # --- TAB 4: PHÂN TÍCH HÀNG LOẠT ĐA NGÔN NGỮ ---
+    with tab_batch:
+        st.subheader("Phân tích Hàng loạt Đánh giá Du lịch Đa ngôn ngữ (Tính năng mở rộng)")
+        st.caption(
+            "Hỗ trợ trộn lẫn đánh giá **Tiếng Việt** và **Tiếng Anh** trong cùng danh sách hoặc tệp CSV "
+            "(cột `review`, `text`, `comment` hoặc `danh_gia`)."
         )
         uploaded_csv = st.file_uploader("Tùy chọn: Tải lên tệp CSV", type=["csv"])
+        default_batch_lines = [
+            SAMPLE_MULTILINGUAL_REVIEWS["Resort Đà Nẵng (Phòng/Nhân viên tốt, Giá buffet & Wi-Fi tệ)"],
+            SAMPLE_MULTILINGUAL_REVIEWS["Homestay Hội An tuyệt vời (Tích cực)"],
+            SAMPLE_MULTILINGUAL_REVIEWS["[English] Da Nang Beach Resort (Mixed Review)"],
+            SAMPLE_MULTILINGUAL_REVIEWS["[English] Delayed Flight Experience (Negative)"],
+        ]
         batch_text = st.text_area(
-            "Danh sách bài đánh giá (mỗi dòng 1 bài):",
-            value="\n".join(SAMPLE_REVIEWS.values()),
+            "Danh sách bài đánh giá (mỗi dòng 1 bài, hỗ trợ Tiếng Việt & Tiếng Anh):",
+            value="\n".join(default_batch_lines),
             height=170,
         )
 
@@ -471,11 +765,12 @@ def main() -> None:
                 reviews_list = [ln.strip() for ln in batch_text.splitlines() if ln.strip()]
 
             if reviews_list:
-                with st.spinner("Đang phân tích hàng loạt bài đánh giá..."):
+                with st.spinner("Đang nhận diện ngôn ngữ và phân tích hàng loạt bài đánh giá..."):
                     batch_out = review_analyzer.analyze_batch(
                         reviews_list,
                         aspect_threshold=aspect_threshold,
                         topic_threshold=topic_threshold,
+                        auto_translate=auto_translate,
                     )
                 st.session_state["last_batch_result"] = batch_out
 
@@ -504,16 +799,33 @@ def main() -> None:
                 mime="text/csv",
             )
 
-    # --- TAB 4: MÔ HÌNH & BỘ NHỚ ĐỆM HUGGING FACE ---
+    # --- TAB 5: MÔ HÌNH, DỊCH VỤ DỊCH & BỘ NHỚ ĐỆM ---
     with tab_models:
-        st.subheader("Mô hình Hugging Face Cục bộ đang sử dụng")
+        st.subheader("1. Mô hình NLP Cục bộ Chính (`mDeBERTa-v3`)")
         st.dataframe(get_model_catalog_table(), width="stretch", hide_index=True)
 
-        st.subheader("Trạng thái Bộ nhớ đệm Cục bộ (`~/.cache/huggingface/hub`)")
+        st.subheader("2. Mô hình Dịch Cục bộ Dự phòng (`Helsinki-NLP Opus-MT`)")
         st.caption(
-            "Trọng số mô hình được lưu trong thư mục cache toàn cục của hệ thống, "
-            "không bao giờ lưu bên trong thư mục mã nguồn bài nộp."
+            "Chỉ được tải tự động khi `googletrans` gặp lỗi (HTTP 403/429 hoặc mất mạng) "
+            "hoặc khi người dùng chủ động chọn chế độ dịch cục bộ ở thanh bên."
         )
+        st.dataframe(get_translation_models_table(), width="stretch", hide_index=True)
+
+        st.subheader("3. Trạng thái Dịch vụ Dịch máy & Cấu hình `.env`")
+        cloud_cfg = get_cloud_translation_config_status()
+        tc1, tc2, tc3 = st.columns(3)
+        tc1.metric("googletrans (Miễn phí)", f"v{get_googletrans_package_version()}")
+        tc2.metric("Cloud API Key (v2)", "Đã cấu hình" if cloud_cfg["v2_api_key_set"] else "Chưa đặt (Tùy chọn)")
+        tc3.metric(
+            "Cloud Service Account (v3)",
+            "Sẵn sàng" if (cloud_cfg["v3_project_set"] and cloud_cfg["v3_credentials_file_exists"]) else "Chưa đặt (Tùy chọn)",
+        )
+        st.caption(
+            "Khóa API / Service Account của Google Cloud Translation API (nếu dùng) được đọc từ biến môi trường hoặc tệp `.env` "
+            "(xem mẫu `.env.example`) và không bao giờ lưu trong mã nguồn hay bài nộp."
+        )
+
+        st.subheader("4. Trạng thái Bộ nhớ đệm Cục bộ (`~/.cache/huggingface/hub`)")
         st.dataframe(inspect_local_cache(), width="stretch", hide_index=True)
 
         st.divider()
@@ -521,7 +833,7 @@ def main() -> None:
         hc1, hc2, hc3 = st.columns([1.2, 1.2, 0.8])
         hub_tag = hc1.selectbox(
             "Tác vụ (pipeline_tag):",
-            options=["zero-shot-classification", "text-classification", "token-classification"],
+            options=["zero-shot-classification", "translation", "text-classification", "token-classification"],
         )
         hub_query = hc2.text_input("Từ khóa tìm kiếm:", value="mDeBERTa-v3-base-xnli")
         hub_limit = hc3.number_input("Số kết quả:", min_value=3, max_value=15, value=5)
